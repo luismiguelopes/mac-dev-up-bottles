@@ -10,6 +10,7 @@ set -euo pipefail
 TAG="${TAG:-sequoia}"
 REPO="${GITHUB_REPOSITORY:?}"
 BUDGET="${BUDGET:-19800}"          # stop starting new builds after this many seconds
+HARD_LIMIT="${HARD_LIMIT:-20400}"  # kill a build still running at this point (job timeout is 355 min)
 DEFAULT_ESTIMATE="${DEFAULT_ESTIMATE:-2700}"
 START=$(date +%s)
 WORK="${RUNNER_TEMP:-/tmp}/bottles"
@@ -29,6 +30,9 @@ gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 ||
     --notes "Homebrew bottles built by GitHub Actions. Consumed by mac-dev-up (BOTTLE_REPO)."
 gh release download "$TAG" -R "$REPO" -p manifest.txt -D "$WORK" --clobber 2>/dev/null || : > "$WORK/manifest.txt"
 MANIFEST="$WORK/manifest.txt"
+# Lower bounds for builds that were cut off by HARD_LIMIT: name|seconds
+gh release download "$TAG" -R "$REPO" -p estimates.txt -D "$WORK" --clobber 2>/dev/null || : > "$WORK/estimates.txt"
+ESTIMATES="$WORK/estimates.txt"
 
 brew update --quiet
 brew ruby "$HERE/plan.rb" "$HERE/formulae.txt" > "$WORK/plan.txt"
@@ -53,6 +57,10 @@ brew tap --force homebrew/core >/dev/null
 preinstalled=$(brew list --formula -1)
 # shellcheck disable=SC2086 # one formula name per word
 [ -n "$preinstalled" ] && brew uninstall --force --ignore-dependencies $preinstalled >/dev/null
+# Uninstalling keeps config files in etc/, and formulae that inreplace their own
+# freshly installed config (e.g. openldap) fail when an older copy is already there.
+ETC="$(brew --prefix)/etc"
+[ -d "$ETC" ] && mv "$ETC" "$WORK/etc.runner" && mkdir -p "$ETC"
 
 plan_line() { row "$1" "$WORK/plan.txt"; }
 installed_current() { [ "$(brew list --versions "$1" 2>/dev/null | awk '{print $NF}')" = "$2" ]; }
@@ -85,8 +93,36 @@ ensure_installed() {
 
 estimate() {
   local secs
-  secs=$(row "$1" "$MANIFEST" | cut -d'|' -f6)
+  secs=$(row "$1" "$ESTIMATES" | cut -d'|' -f2)
+  [ -n "$secs" ] || secs=$(row "$1" "$MANIFEST" | cut -d'|' -f6)
   echo "${secs:-$DEFAULT_ESTIMATE}"
+}
+
+kill_tree() {
+  local pid=$1 child
+  for child in $(pgrep -P "$pid" || true); do kill_tree "$child"; done
+  kill -TERM "$pid" 2>/dev/null || true
+}
+
+# Runs a command until HARD_LIMIT; returns 124 if it had to be killed.
+with_deadline() {
+  local pid rc=0
+  "$@" & pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ $(( $(date +%s) - START )) -ge "$HARD_LIMIT" ]; then
+      kill_tree "$pid"; wait "$pid" 2>/dev/null || true
+      return 124
+    fi
+    sleep 15
+  done
+  wait "$pid" || rc=$?
+  return "$rc"
+}
+
+save_estimate() {
+  { awk -F'|' -v n="$1" '$1 != n' "$ESTIMATES"; echo "$1|$2"; } > "$WORK/e.tmp"
+  mv "$WORK/e.tmp" "$ESTIMATES"
+  gh release upload "$TAG" -R "$REPO" "$ESTIMATES" --clobber
 }
 
 needed_later() {
@@ -115,30 +151,47 @@ publish() {
   gh release upload "$TAG" -R "$REPO" "$MANIFEST" --clobber
 }
 
-BUILT="" FAILED="" DEFERRED="" REMAINING="$TODO"
+BUILT="" FAILED="" DEFERRED="" STARTED="" REMAINING="$TODO"
 for name in $TODO; do
   REMAINING=$(echo "$REMAINING" | tr ' ' '\n' | grep -vx "$name" | tr '\n' ' ' || true)
   line=$(plan_line "$name")
   ver=$(echo "$line" | cut -d'|' -f2)
   deps=$(echo "$line" | cut -d'|' -f4)
 
+  # A formula that cannot finish in the remaining time waits for a fresh run; the
+  # first formula of a run always starts, so even very long builds get a full job.
   elapsed=$(( $(date +%s) - START ))
-  if [ $(( elapsed + $(estimate "$name") * 5 / 4 )) -gt "$BUDGET" ]; then
+  if [ -n "$STARTED" ] && [ $(( elapsed + $(estimate "$name") * 5 / 4 )) -gt "$BUDGET" ]; then
     DEFERRED="$DEFERRED $name"; continue
   fi
 
-  missing=""
-  for d in $deps; do ensure_installed "$d" || missing="$missing $d"; done
+  missing="" waiting=""
+  for d in $deps; do
+    ensure_installed "$d" && continue
+    case " $DEFERRED " in *" $d "*) waiting="$waiting $d" ;; *) missing="$missing $d" ;; esac
+  done
   if [ -n "$missing" ]; then
     summary "- $name: skipped, dependencies not available:$missing"
     FAILED="$FAILED $name"; continue
   fi
+  if [ -n "$waiting" ]; then
+    DEFERRED="$DEFERRED $name"; continue
+  fi
 
   brew uninstall --force --ignore-dependencies "$name" >/dev/null 2>&1 || true
+  STARTED=1
   t0=$(date +%s)
-  if brew install --build-bottle "$name" && publish "$name" "$ver" $(( $(date +%s) - t0 )); then
+  rc=0
+  with_deadline brew install --build-bottle "$name" || rc=$?
+  secs=$(( $(date +%s) - t0 ))
+  if [ "$rc" -eq 0 ] && publish "$name" "$ver" "$secs"; then
     BUILT="$BUILT $name"
-    summary "- $name $ver: built in $(( ($(date +%s) - t0) / 60 )) min"
+    summary "- $name $ver: built in $(( secs / 60 )) min"
+  elif [ "$rc" -eq 124 ]; then
+    save_estimate "$name" $(( secs * 2 ))
+    brew uninstall --force --ignore-dependencies "$name" >/dev/null 2>&1 || true
+    DEFERRED="$DEFERRED $name"
+    summary "- $name $ver: still building after $(( secs / 60 )) min, stopped at the job time limit"
   else
     FAILED="$FAILED $name"
     summary "- $name $ver: FAILED"
@@ -151,8 +204,11 @@ summary "Built:${BUILT:- none}"
 summary "Failed:${FAILED:- none}"
 summary "Deferred to next run:${DEFERRED:- none}"
 
+# Chain only on progress, so a formula too long for a whole job doesn't loop forever.
 if [ -n "$DEFERRED" ] && [ -n "$BUILT" ] && [ -n "${GITHUB_WORKFLOW_REF:-}" ]; then
   gh workflow run build.yml -R "$REPO" --ref "${GITHUB_REF_NAME:-main}"
   summary "Queued another run for the deferred formulae."
+elif [ -n "$DEFERRED" ]; then
+  summary "No formula finished in this run; deferred ones need more than one job's time."
 fi
 [ -z "$FAILED" ]
