@@ -1,0 +1,30 @@
+name: build bottles
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [formulae.txt, plan.rb, build.sh, .github/workflows/build.yml]
+
+concurrency:
+  group: bottles
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  build:
+    # Last Intel (x86_64) macOS image on GitHub Actions; retired in fall 2027.
+    runs-on: macos-15-intel
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build and publish bottles
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: sequoia
+        run: bash build.sh
