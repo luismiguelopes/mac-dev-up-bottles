@@ -3,6 +3,9 @@ name: build bottles
 on:
   schedule:
     - cron: "0 3 * * *"
+    # Fresh bottles shortly before the weekly mac-dev-up run (SCHEDULE = Sun,15:00,
+    # Lisbon time), so it rarely meets a version released since the daily build.
+    - cron: "0 12 * * 0"
   workflow_dispatch:
   push:
     branches: [main]

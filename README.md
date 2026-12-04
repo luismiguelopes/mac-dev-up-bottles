@@ -20,7 +20,7 @@ those bottles on GitHub's `macos-15-intel` runners instead, and
    name|version|asset|bottle_file|sha256|build_seconds
    ```
 
-4. The workflow runs daily. A run stops starting new builds after ~5.5 h and queues another
+4. The workflow runs daily, plus Sunday 12:00 UTC to be fresh for a weekly mac-dev-up run (adjust it to your `SCHEDULE`). A run stops starting new builds after ~5.5 h and queues another
    run for whatever is left, so the first full build spreads over several runs.
 
 ## Using it
