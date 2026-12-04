@@ -32,7 +32,9 @@ visit = lambda do |f|
   return if state[f.full_name] == :done
   raise "dependency cycle at #{f.full_name}" if state[f.full_name] == :visiting
   state[f.full_name] = :visiting
-  build_needs(f).each_value { |df| visit.call(df) }
+  # A formula with an official bottle is poured, never built, so only its
+  # runtime dependencies matter.
+  (f.bottled? ? runtime_closure(f) : build_needs(f)).each_value { |df| visit.call(df) }
   state[f.full_name] = :done
   order << f
 end
