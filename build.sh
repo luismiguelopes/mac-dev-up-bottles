@@ -151,25 +151,41 @@ publish() {
   gh release upload "$TAG" -R "$REPO" "$MANIFEST" --clobber
 }
 
-BUILT="" FAILED="" DEFERRED="" STARTED="" REMAINING="$TODO"
+BUILT="" FAILED="" DEFERRED="" TOO_LONG="" STARTED="" REMAINING="$TODO"
 for name in $TODO; do
   REMAINING=$(echo "$REMAINING" | tr ' ' '\n' | grep -vx "$name" | tr '\n' ' ' || true)
   line=$(plan_line "$name")
   ver=$(echo "$line" | cut -d'|' -f2)
   deps=$(echo "$line" | cut -d'|' -f4)
 
+  # A build already cut off by a whole job's time limit can never finish on this
+  # runner; skipping it keeps it from blocking everything else in every run.
+  # Delete estimates.txt from the release to try again.
+  est=$(estimate "$name")
+  if [ "$est" -gt "$BUDGET" ]; then
+    TOO_LONG="$TOO_LONG $name"
+    summary "- $name: needs more than one job (~$(( est / 3600 )) h), skipped"
+    continue
+  fi
   # A formula that cannot finish in the remaining time waits for a fresh run; the
-  # first formula of a run always starts, so even very long builds get a full job.
+  # first formula of a run always starts, so long builds get a full job.
   elapsed=$(( $(date +%s) - START ))
-  if [ -n "$STARTED" ] && [ $(( elapsed + $(estimate "$name") * 5 / 4 )) -gt "$BUDGET" ]; then
+  if [ -n "$STARTED" ] && [ $(( elapsed + est * 5 / 4 )) -gt "$BUDGET" ]; then
     DEFERRED="$DEFERRED $name"; continue
   fi
 
-  missing="" waiting=""
+  missing="" waiting="" blocked=""
   for d in $deps; do
     ensure_installed "$d" && continue
-    case " $DEFERRED " in *" $d "*) waiting="$waiting $d" ;; *) missing="$missing $d" ;; esac
+    case " $DEFERRED " in *" $d "*) waiting="$waiting $d"; continue ;; esac
+    case " $TOO_LONG " in *" $d "*) blocked="$blocked $d"; continue ;; esac
+    missing="$missing $d"
   done
+  if [ -n "$blocked" ]; then
+    TOO_LONG="$TOO_LONG $name"
+    summary "- $name: skipped, depends on formulae too long to build here:$blocked"
+    continue
+  fi
   if [ -n "$missing" ]; then
     summary "- $name: skipped, dependencies not available:$missing"
     FAILED="$FAILED $name"; continue
@@ -203,6 +219,7 @@ summary ""
 summary "Built:${BUILT:- none}"
 summary "Failed:${FAILED:- none}"
 summary "Deferred to next run:${DEFERRED:- none}"
+summary "Too long for a GitHub job:${TOO_LONG:- none}"
 
 # Chain only on progress, so a formula too long for a whole job doesn't loop forever.
 if [ -n "$DEFERRED" ] && [ -n "$BUILT" ] && [ -n "${GITHUB_WORKFLOW_REF:-}" ]; then
