@@ -49,7 +49,14 @@ brew update --quiet
 brew ruby "$HERE/plan.rb" "$HERE/formulae.txt" > "$WORK/plan.txt"
 
 row() { awk -F'|' -v n="$1" '$1 == n' "$2"; }
-ours_current() { [ "$(row "$1" "$MANIFEST" | cut -d'|' -f2)" = "$2" ]; }
+# The manifest alone is not proof: an earlier upload could have failed after it
+# was written, so the bottle must also exist in the release.
+ASSETS=$(retry gh release view "$TAG" -R "$REPO" --json assets -q '.assets[].name')
+ours_current() {
+  local line
+  line=$(row "$1" "$MANIFEST")
+  [ "$(echo "$line" | cut -d'|' -f2)" = "$2" ] && grep -qxF "$(echo "$line" | cut -d'|' -f3)" <<< "$ASSETS"
+}
 
 TODO=""
 while IFS='|' read -r name ver official deps; do
@@ -169,6 +176,7 @@ publish() {
   if [ "$asset" != "$file" ]; then mv "$WORK/out/$file" "$WORK/out/$asset" || return 1; fi
   old=$(row "$name" "$MANIFEST" | cut -d'|' -f3)
   retry gh release upload "$TAG" -R "$REPO" "$WORK/out/$asset" --clobber || return 1
+  ASSETS="$ASSETS"$'\n'"$asset"
   # Rewrite the manifest in plan order so dependencies always precede dependents.
   { awk -F'|' -v n="$name" '$1 != n' "$MANIFEST"; echo "$name|$ver|$asset|$file|$sum|$secs"; } > "$WORK/m.unsorted" || return 1
   : > "$MANIFEST"
