@@ -1,7 +1,9 @@
 # Prints the build closure of the formulae listed in ARGV[0], dependencies first:
 #   name|pkg_version|official_bottle(0/1)|deps needed to build it (space separated)
+# Skips test-only and optional deps. A dep can be tagged both :build and :test
+# (curl's pkgconf), and that one is still needed to build.
 def wanted?(dep)
-  !dep.test? && !dep.optional?
+  !dep.optional? && (dep.build? || !dep.test?)
 end
 
 def runtime_closure(f, seen = {})

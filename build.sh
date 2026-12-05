@@ -186,9 +186,15 @@ for name in $TODO; do
     DEFERRED="$DEFERRED $name"; continue
   fi
 
-  clean_env "$deps"
+  # Install deps in plan order: pouring a dependent first makes brew build its
+  # missing dependencies from source (openssl@4 under libngtcp2).
+  ordered=""
+  while IFS='|' read -r n _; do
+    case " $deps " in *" $n "*) ordered="$ordered $n" ;; esac
+  done < "$WORK/plan.txt"
+  clean_env "$ordered"
   missing="" waiting="" blocked=""
-  for d in $deps; do
+  for d in $ordered; do
     ensure_installed "$d" && continue
     case " $DEFERRED " in *" $d "*) waiting="$waiting $d"; continue ;; esac
     case " $TOO_LONG " in *" $d "*) blocked="$blocked $d"; continue ;; esac
