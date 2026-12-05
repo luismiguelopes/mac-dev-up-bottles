@@ -19,6 +19,17 @@ mkdir -p "$WORK/out" "$WORK/dl" "$WORK/bin"
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 \
        HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_NO_ENV_HINTS=1
 
+# GitHub's API drops requests now and then; a lost upload must not pass as published.
+retry() {
+  local i
+  for i in 1 2 3 4 5; do
+    "$@" && return 0
+    echo "attempt $i failed: $*" >&2
+    sleep $(( i * 15 ))
+  done
+  return 1
+}
+
 summary() { echo "$*"; [ -n "${GITHUB_STEP_SUMMARY:-}" ] && echo "$*" >> "$GITHUB_STEP_SUMMARY"; return 0; }
 
 # gh is itself one of the formulae we rebuild, so keep a private copy of the runner's binary.
@@ -73,8 +84,8 @@ install_ours() {
   sum=$(echo "$line" | cut -d'|' -f5)
   # Kept after use: the per-formula clean environment reinstalls the same deps often.
   if ! echo "$sum  $WORK/dl/$file" | shasum -a 256 -c - >/dev/null 2>&1; then
-    gh release download "$TAG" -R "$REPO" -p "$asset" -O "$WORK/dl/$file" --clobber
-    echo "$sum  $WORK/dl/$file" | shasum -a 256 -c - >/dev/null
+    retry gh release download "$TAG" -R "$REPO" -p "$asset" -O "$WORK/dl/$file" --clobber || return 1
+    echo "$sum  $WORK/dl/$file" | shasum -a 256 -c - >/dev/null || return 1
   fi
   brew install "$WORK/dl/$file"
 }
@@ -144,24 +155,28 @@ with_deadline() {
 save_estimate() {
   { awk -F'|' -v n="$1" '$1 != n' "$ESTIMATES"; echo "$1|$2"; } > "$WORK/e.tmp"
   mv "$WORK/e.tmp" "$ESTIMATES"
-  gh release upload "$TAG" -R "$REPO" "$ESTIMATES" --clobber
+  retry gh release upload "$TAG" -R "$REPO" "$ESTIMATES" --clobber || true
 }
 
+# Called from an if, where set -e is off, so every step checks its own status.
 publish() {
-  local name=$1 ver=$2 secs=$3 file sum asset old
-  (cd "$WORK/out" && rm -f ./*.bottle.* && brew bottle --json --no-rebuild "$name" >/dev/null)
-  file=$(cd "$WORK/out" && for f in ./*.bottle.tar.gz; do echo "${f#./}"; break; done)
-  sum=$(shasum -a 256 "$WORK/out/$file" | awk '{print $1}')
+  local name=$1 ver=$2 secs=$3 file="" sum asset old f
+  (cd "$WORK/out" && rm -f ./*.bottle.* && brew bottle --json --no-rebuild "$name" >/dev/null) || return 1
+  for f in "$WORK"/out/*.bottle.tar.gz; do [ -f "$f" ] && file=${f##*/}; break; done
+  [ -n "$file" ] || return 1
+  sum=$(shasum -a 256 "$WORK/out/$file" | awk '{print $1}') || return 1
   asset=${file//@/-at-}
-  [ "$asset" != "$file" ] && mv "$WORK/out/$file" "$WORK/out/$asset"
+  if [ "$asset" != "$file" ]; then mv "$WORK/out/$file" "$WORK/out/$asset" || return 1; fi
   old=$(row "$name" "$MANIFEST" | cut -d'|' -f3)
-  gh release upload "$TAG" -R "$REPO" "$WORK/out/$asset" --clobber
-  [ -n "$old" ] && [ "$old" != "$asset" ] && gh release delete-asset "$TAG" "$old" -R "$REPO" -y || true
+  retry gh release upload "$TAG" -R "$REPO" "$WORK/out/$asset" --clobber || return 1
   # Rewrite the manifest in plan order so dependencies always precede dependents.
-  { awk -F'|' -v n="$name" '$1 != n' "$MANIFEST"; echo "$name|$ver|$asset|$file|$sum|$secs"; } > "$WORK/m.unsorted"
+  { awk -F'|' -v n="$name" '$1 != n' "$MANIFEST"; echo "$name|$ver|$asset|$file|$sum|$secs"; } > "$WORK/m.unsorted" || return 1
   : > "$MANIFEST"
   while IFS='|' read -r n _; do row "$n" "$WORK/m.unsorted" >> "$MANIFEST"; done < "$WORK/plan.txt"
-  gh release upload "$TAG" -R "$REPO" "$MANIFEST" --clobber
+  retry gh release upload "$TAG" -R "$REPO" "$MANIFEST" --clobber || return 1
+  if [ -n "$old" ] && [ "$old" != "$asset" ]; then
+    retry gh release delete-asset "$TAG" "$old" -R "$REPO" -y || true
+  fi
 }
 
 BUILT="" FAILED="" DEFERRED="" TOO_LONG="" STARTED=""
@@ -240,7 +255,7 @@ done
 keep=$(cut -d'|' -f3 "$MANIFEST")
 for asset in $(gh release view "$TAG" -R "$REPO" --json assets -q '.assets[].name'); do
   case "$asset" in manifest.txt|estimates.txt) continue ;; esac
-  grep -qxF "$asset" <<< "$keep" || gh release delete-asset "$TAG" "$asset" -R "$REPO" -y
+  grep -qxF "$asset" <<< "$keep" || retry gh release delete-asset "$TAG" "$asset" -R "$REPO" -y || true
 done
 
 summary ""
