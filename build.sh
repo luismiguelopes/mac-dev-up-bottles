@@ -71,10 +71,32 @@ install_ours() {
   asset=$(echo "$line" | cut -d'|' -f3)
   file=$(echo "$line" | cut -d'|' -f4)
   sum=$(echo "$line" | cut -d'|' -f5)
-  gh release download "$TAG" -R "$REPO" -p "$asset" -O "$WORK/dl/$file" --clobber
-  echo "$sum  $WORK/dl/$file" | shasum -a 256 -c - >/dev/null
+  # Kept after use: the per-formula clean environment reinstalls the same deps often.
+  if ! echo "$sum  $WORK/dl/$file" | shasum -a 256 -c - >/dev/null 2>&1; then
+    gh release download "$TAG" -R "$REPO" -p "$asset" -O "$WORK/dl/$file" --clobber
+    echo "$sum  $WORK/dl/$file" | shasum -a 256 -c - >/dev/null
+  fi
   brew install "$WORK/dl/$file"
-  rm -f "$WORK/dl/$file"
+}
+
+# Leaves only the given formulae installed. A build otherwise links against
+# whatever an earlier build left behind (python@3.15 picked up gettext's libintl
+# without declaring it), producing bottles that break where that is missing.
+clean_env() {
+  local keep=" $1 " f
+  for f in $(brew list --formula -1); do
+    case "$keep" in *" $f "*) ;; *) brew uninstall --force --ignore-dependencies "$f" >/dev/null 2>&1 || true ;; esac
+  done
+}
+
+# Refuses a keg that links to undeclared formulae or to libraries that are missing.
+linkage_ok() {
+  local out
+  out=$(brew linkage "$1" 2>&1 || true)
+  if grep -qE '^(Undeclared dependencies with linkage|Missing libraries):' <<< "$out"; then
+    echo "$out" | sed -n '/^Undeclared dependencies with linkage:/,/^$/p;/^Missing libraries:/,/^$/p'
+    return 1
+  fi
 }
 
 ensure_installed() {
@@ -125,15 +147,6 @@ save_estimate() {
   gh release upload "$TAG" -R "$REPO" "$ESTIMATES" --clobber
 }
 
-needed_later() {
-  local name=$1 other deps
-  for other in $REMAINING; do
-    deps=$(plan_line "$other" | cut -d'|' -f4)
-    case " $deps " in *" $name "*) return 0 ;; esac
-  done
-  return 1
-}
-
 publish() {
   local name=$1 ver=$2 secs=$3 file sum asset old
   (cd "$WORK/out" && rm -f ./*.bottle.* && brew bottle --json --no-rebuild "$name" >/dev/null)
@@ -151,9 +164,8 @@ publish() {
   gh release upload "$TAG" -R "$REPO" "$MANIFEST" --clobber
 }
 
-BUILT="" FAILED="" DEFERRED="" TOO_LONG="" STARTED="" REMAINING="$TODO"
+BUILT="" FAILED="" DEFERRED="" TOO_LONG="" STARTED=""
 for name in $TODO; do
-  REMAINING=$(echo "$REMAINING" | tr ' ' '\n' | grep -vx "$name" | tr '\n' ' ' || true)
   line=$(plan_line "$name")
   ver=$(echo "$line" | cut -d'|' -f2)
   deps=$(echo "$line" | cut -d'|' -f4)
@@ -174,6 +186,7 @@ for name in $TODO; do
     DEFERRED="$DEFERRED $name"; continue
   fi
 
+  clean_env "$deps"
   missing="" waiting="" blocked=""
   for d in $deps; do
     ensure_installed "$d" && continue
@@ -200,7 +213,10 @@ for name in $TODO; do
   rc=0
   with_deadline brew install --build-bottle "$name" || rc=$?
   secs=$(( $(date +%s) - t0 ))
-  if [ "$rc" -eq 0 ] && publish "$name" "$ver" "$secs"; then
+  if [ "$rc" -eq 0 ] && ! linkage_ok "$name"; then
+    FAILED="$FAILED $name"
+    summary "- $name $ver: FAILED, bad linkage (not published)"
+  elif [ "$rc" -eq 0 ] && publish "$name" "$ver" "$secs"; then
     BUILT="$BUILT $name"
     summary "- $name $ver: built in $(( secs / 60 )) min"
   elif [ "$rc" -eq 124 ]; then
@@ -212,7 +228,13 @@ for name in $TODO; do
     FAILED="$FAILED $name"
     summary "- $name $ver: FAILED"
   fi
-  needed_later "$name" || brew uninstall --force --ignore-dependencies "$name" >/dev/null 2>&1 || true
+done
+
+# Drop bottles that no longer belong to any formula in the manifest.
+keep=$(cut -d'|' -f3 "$MANIFEST")
+for asset in $(gh release view "$TAG" -R "$REPO" --json assets -q '.assets[].name'); do
+  case "$asset" in manifest.txt|estimates.txt) continue ;; esac
+  grep -qxF "$asset" <<< "$keep" || gh release delete-asset "$TAG" "$asset" -R "$REPO" -y
 done
 
 summary ""
