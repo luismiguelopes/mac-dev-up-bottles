@@ -94,7 +94,7 @@ install_ours() {
     retry gh release download "$TAG" -R "$REPO" -p "$asset" -O "$WORK/dl/$file" --clobber || return 1
     echo "$sum  $WORK/dl/$file" | shasum -a 256 -c - >/dev/null || return 1
   fi
-  brew install "$WORK/dl/$file"
+  brew install --overwrite "$WORK/dl/$file"
 }
 
 # Leaves only the given formulae installed. A build otherwise links against
@@ -123,7 +123,7 @@ ensure_installed() {
   official=$(plan_line "$name" | cut -d'|' -f3)
   installed_current "$name" "$ver" && return 0
   if [ "$official" = 1 ]; then
-    brew install "$name"
+    brew install --overwrite "$name"
   elif ours_current "$name" "$ver"; then
     install_ours "$name"
   else
